@@ -19,7 +19,7 @@ from diagnostics import Event
 import state
 import ozon_short
 
-VERSION = "10.0.31-manual"
+VERSION = "10.0.32-manual"
 MOSCOW = timezone(timedelta(hours=3))
 APIFY_PENDING = "Apify ещё собирает карточку"
 
@@ -144,8 +144,8 @@ def retry_moment(events: list[Event]) -> float | None:
     return min(moments) if moments else None
 
 
-def next_action(product, has_photo: bool, events: list[Event]) -> str:
-    """Одно следующее действие для администратора."""
+def next_action(product, has_photo: bool, events: list[Event], *, diagnostic: bool = True) -> str:
+    """Подсказка к черновику или подробная рекомендация для диагностики."""
     missing = []
     if not product.title.strip() or product.provisional_title:
         missing.append("title")
@@ -160,6 +160,8 @@ def next_action(product, has_photo: bool, events: list[Event]) -> str:
     if any(event.source.startswith("apify.") and event.outcome == "pending" for event in events):
         return APIFY_PENDING + ". Нажмите «Дозагрузить», чтобы забрать результат."
     if len(missing) == 3 and product.marketplace == "ozon" and ozon_short.canonical_url(product.url):
+        if not diagnostic:
+            return "Не удалось открыть ссылку. Пришлите полную ссылку на товар или повторите через 5 минут."
         if not ozon_short.token():
             return "Ozon не раскрыл ссылку. Для автозагрузки добавьте APIFY_OZON_SHORT_TOKEN в Railway."
         if any(e.source == ozon_short.SOURCE and e.outcome == "skipped" for e in events):

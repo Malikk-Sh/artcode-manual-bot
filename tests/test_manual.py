@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from aiogram.exceptions import TelegramRetryAfter
 from aiogram.methods import SendPhoto
@@ -66,6 +66,41 @@ class ManualBot(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.get(self.draft.id).state, "draft")
         self.assertFalse(hasattr(delivery, "run_queue"))
         self.assertFalse(hasattr(self.store, "schedule"))
+
+    async def test_import_notice_and_progress(self):
+        message = SimpleNamespace(from_user=SimpleNamespace(id=1), chat=SimpleNamespace(id=2),
+                                  answer=AsyncMock(return_value=AsyncMock()))
+        link = "https://ozon.ru/t/AbC1234"
+        item = DraftItem(Product("ozon", "Термос", link, price=555, price_source="apify"), b"photo")
+        with patch.dict(os.environ, APIFY_OZON_SHORT_TOKEN="test-only"), \
+                patch.object(bot, "retrieve_links", AsyncMock(return_value=[(item, "")])), \
+                patch.object(bot, "show_preview", AsyncMock()):
+            await bot.collect_links(message, self.api, self.store, asyncio.Semaphore(1), [link], hints=False)
+        self.assertEqual(message.answer.await_args.args[0], "⏳ Собираю карточку…")
+        for count in (1, 3):
+            status = SimpleNamespace(edit_text=Mock(), bot=AsyncMock())
+            token = bot.IMPORT_COUNTS.set(bot.ImportCounts())
+            try:
+                with patch.object(bot.asyncio, "sleep", AsyncMock(side_effect=[None, asyncio.CancelledError])):
+                    with self.assertRaises(asyncio.CancelledError):
+                        await bot.import_progress(status, "Собираю карточку…", "", count)
+            finally:
+                bot.IMPORT_COUNTS.reset(token)
+            text = status.edit_text.call_args.args[0]
+            self.assertIn(" с", text)
+            self.assertEqual("Готово" in text, count > 1)
+
+    async def test_diagnostics_button_sends_separate_message(self):
+        btn = next(b for row in bot.item_buttons(self.draft, 0, more=True)
+                   for b in row if b.text == "🩺 Диагностика")
+        cb = SimpleNamespace(from_user=SimpleNamespace(id=1), data=btn.callback_data,
+                             answer=AsyncMock(), message=SimpleNamespace(chat=SimpleNamespace(id=2), message_id=45))
+        details = "Ход загрузки · apify.ozon_short:ok"
+        with patch.object(bot, "diagnose", AsyncMock(return_value=details)) as diag:
+            await bot.on_callback(cb, self.api, self.store, asyncio.Semaphore(1))
+        self.assertEqual(diag.await_args.args[0], self.product.url)
+        self.assertEqual(self.api.send_message.await_args.args, (2, details))
+        self.api.edit_message_text.assert_not_awaited()
 
     async def test_missing_channel(self):
         with patch.object(bot, "CHANNEL_ID", None):

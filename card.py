@@ -146,8 +146,29 @@ def display_price(product: Product) -> Product:
                    price_note=" · ".join(filter(None, (label, *notes))))
 
 
+def visible_price_note(note: str, source: str = "") -> str:
+    """Для карточки оставляем условия цены. Источник доступен в диагностике."""
+    services = {"wbcon", "apify", "parserhub", "bhapi", source.casefold()}
+    visible = []
+    for part in note.split("·"):
+        part = part.strip()
+        label = part.casefold()
+        if label in services or label.startswith("по данным "):
+            continue
+        if label.startswith("регион и вариант сервиса "):
+            part = "регион и вариант источника"
+        elif label.startswith("регион сервиса "):
+            part = "регион источника"
+        visible.append(part)
+    return " · ".join(visible)
+
+
+def without_price_source(product: Product) -> Product:
+    return replace(product, price_note=visible_price_note(product.price_note, product.price_source))
+
+
 def price_html(product: Product) -> str:
-    product = display_price(product)
+    product = without_price_source(display_price(product))
     if not product.price:
         return ""
 

@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 from PIL import Image
 
 import apify_ozon
+import report
 import bot
 import publication_settings as settings
 from card import Product
@@ -42,7 +43,10 @@ class ChannelEditor(unittest.IsolatedAsyncioTestCase):
     def test_public_and_admin_price(self):
         for count in (1, 2):
             draft = replace(self.draft, items=(self.item,) * count)
-            self.assertIn("по данным Apify", post_caption(draft))
+            self.assertNotIn("Apify", post_caption(draft))
+            self.assertNotIn("Apify", bot.preview_text(draft))
+            self.assertIn("с Ozon Картой", post_caption(draft))
+            self.assertIn("899", post_caption(draft))
             public = post_caption(draft, public=True)
             self.assertIn("~ <b>899", public)
             self.assertIn(self.product.url, public)
@@ -50,6 +54,38 @@ class ChannelEditor(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(hidden, public)
         normal = replace(self.item, product=replace(self.product, conditional_price=None))
         self.assertIn("~ <b>978", post_caption(replace(draft, items=(normal,)), public=True))
+        self.assertIn("по данным Apify", "\n".join(report.summary(self.product, True, [])))
+
+    async def test_saved_draft_keeps_diagnostics_separate(self):
+        stored = self.store.get(self.draft.id)
+        item = stored.items[0]
+        self.assertEqual(item.product.price_note, "по данным Apify")
+        for note in ("по данным Apify", "с Ozon Картой · Apify", "по данным WBCON"):
+            p = replace(item.product, price_note=note, price_source="apify", price_at=int(time.time()),
+                        alternatives={"price": {"value": "750", "label": "Apify", "source": "apify"}})
+            draft = replace(stored, items=(replace(item, product=p),))
+            with patch.object(bot, "send_view", AsyncMock()) as send:
+                await bot.show_item(None, self.store, draft, 0, more=True)
+            title, buttons = send.await_args.args[3:5]
+            self.assertIn("🩺 Диагностика", str(buttons))
+            for text in (title, bot.preview_text(draft)):
+                self.assertIn("с Ozon Картой", text)
+                self.assertIn("750", text)
+                self.assertNotIn("Apify", text)
+                self.assertNotIn("WBCON", text)
+
+    async def test_failed_import_is_actionable_without_technical_details(self):
+        p = Product("ozon", "", "https://ozon.ru/t/AbC1234",
+                    gaps={"title": "Apify: ошибка (HTTP 401) · invalid-token"})
+        draft = replace(self.draft, items=(DraftItem(p),))
+        with patch.object(bot, "send_view", AsyncMock()) as send:
+            await bot.show_item(None, self.store, draft, 0, more=True)
+        for text in (bot.preview_text(draft), send.await_args.args[3]):
+            self.assertIn("Осталось заполнить", text)
+            for private in ("apify", "railway", "http", "invalid-token"):
+                self.assertNotIn(private, text.casefold().replace(p.url.casefold(), ""))
+        with patch.dict("os.environ", APIFY_OZON_SHORT_TOKEN="test-only"):
+            self.assertIn("отклонил ключ", "\n".join(report.summary(p, False, [])))
 
     def test_title_and_square_dense_collages(self):
         self.assertEqual(collage_heading(self.draft, True), "")

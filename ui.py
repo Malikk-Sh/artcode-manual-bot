@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import html
+import re
 from decimal import Decimal
 
 from card import fmt_price, short_text
@@ -86,7 +87,10 @@ HELP_TEXT = (
 )
 
 
-FIELD_KEYS = {"название": "title", "цена": "price", "фото": "photo"}
+def reference_text(product) -> str:
+    """Сохранённые справки могут содержать название сервиса перед датой."""
+    note = re.sub(r"\((?:Apify|WBCON|BHAPI|ParserHub), ", "(", product.reference_note, flags=re.I)
+    return html.escape(short_text(note, 160))
 
 
 def status_notes(draft_items, *, ready: bool, many: bool) -> str:
@@ -103,7 +107,7 @@ def status_notes(draft_items, *, ready: bool, many: bool) -> str:
                 amount = fmt_price(Decimal(option["value"]))
                 fields = fields.replace("цена", f"{amount} по артикулу WB · подтвердите", 1)
             if APIFY_PENDING in item.product.gaps.values():
-                fields += f" · {APIFY_PENDING}"
+                fields += " · ещё загружается"
             missing.append(f"{index}. {fields}")
             continue
         missing.append(", ".join(item.missing))
@@ -114,10 +118,10 @@ def status_notes(draft_items, *, ready: bool, many: bool) -> str:
         else:
             item = draft_items[0]
             if item.product.reference_note:
-                text += "\nℹ️ " + html.escape(short_text(item.product.reference_note, 160))
-            action = (APIFY_PENDING + ". Заберите результат через «Ещё» → «Загрузить недостающее»."
+                text += "\nℹ️ " + reference_text(item.product)
+            action = ("Карточка ещё загружается. Нажмите «Ещё» → «Загрузить недостающее» чуть позже."
                       if APIFY_PENDING in item.product.gaps.values()
-                      else next_action(item.product, item.photo is not None, []))
+                      else next_action(item.product, item.photo is not None, [], diagnostic=False))
             text += "\n👉 " + html.escape(action)
         return text
     if ready:
@@ -133,11 +137,9 @@ def alternatives_note(product) -> str:
         price = alt["price"]
         value = fmt_price(Decimal(price["value"]))
         if price.get("article_price"):
-            from report import PRICE_SOURCES
-            source = PRICE_SOURCES.get(price["source"], price["source"])
-            lines.append(f"Общая цена WB · {value} · {source} · размер не подтверждён")
+            lines.append(f"Общая цена WB · {value} · размер не подтверждён")
         else:
-            lines.append(f"Цена из {price.get('label', 'другого источника')}: {value}")
+            lines.append(f"Другой вариант цены · {value}")
     if "title" in alt:
-        lines.append(f"Название из {alt['title'].get('label', 'другого источника')}: «{short_text(alt['title']['value'], 60)}»")
+        lines.append(f"Другой вариант названия · «{short_text(alt['title']['value'], 60)}»")
     return "\n".join(html.escape(line) for line in lines)

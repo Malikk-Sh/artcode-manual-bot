@@ -18,7 +18,7 @@ from branding import (
     COLLECTION_HEADING, COLLECTION_HEADING_LIMIT, HIDDEN_COLLECTION_HEADING,
     collection_heading, custom_collection_heading,
 )
-from card import Product, display_price, fmt_price, price_html, title_html, short_text
+from card import Product, display_price, fmt_price, price_html, title_html, short_text, without_price_source
 from drafts import Draft, DraftItem
 
 
@@ -370,22 +370,6 @@ def encode(canvas) -> bytes:
     buffer = io.BytesIO()
     canvas.save(buffer, "JPEG", quality=90, optimize=True, progressive=True)
     return buffer.getvalue()
-
-
-def without_price_source(product: Product) -> Product:
-    services = {"wbcon", "apify", "parserhub", "bhapi", product.price_source.casefold()}
-    visible = []
-    for part in product.price_note.split("·"):
-        part = part.strip()
-        label = part.casefold()
-        if label in services or label.startswith("по данным "):
-            continue
-        if label.startswith("регион и вариант сервиса "):
-            part = "регион и вариант источника"
-        elif label.startswith("регион сервиса "):
-            part = "регион источника"
-        visible.append(part)
-    return replace(product, price_note=" · ".join(visible))
 
 
 def channel_price(product: Product) -> Product:

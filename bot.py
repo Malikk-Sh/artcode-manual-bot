@@ -47,7 +47,8 @@ from branding import (
     BRAND_NAME, COLLECTION_HEADING, COLLECTION_HEADING_LIMIT, HIDDEN_COLLECTION_HEADING,
     custom_collection_heading,
 )
-from card import WB_ARTICLE_PRICE_NOTE, ParseError, Product, build_caption, fmt_price, manual_price, parse_price, short_text, shorten_name
+from card import (WB_ARTICLE_PRICE_NOTE, ParseError, Product, build_caption, fmt_price,
+                  manual_price, parse_price, short_text, shorten_name, visible_price_note)
 from collage import LAYOUT_NAMES, caption_units, collage_heading, post_caption, post_photo
 from data_paths import data_path
 from delivery import MOSCOW, SEND_UNKNOWN, check_channel, parse_channel, publish
@@ -199,7 +200,7 @@ def item_buttons(draft: Draft, index: int, *, more: bool = False) -> list[list[I
                      action("🎞 Галерея" if photos else "🔎 Найти фото", "gallery", draft, index)])
         rows.append([action("📷 Цена со скриншота", "edit", draft, "screenshot", index)])
         if wbcon.available(product):
-            rows.append([action("🌐 Проверить через WBCON", "external", draft, index)])
+            rows.append([action("🌐 Проверить по артикулу", "external", draft, index)])
         rows.append([action("🩺 Диагностика", "diag", draft, index)])
         if product.title and shorten_name(product.title) != product.title:
             rows.append([action("✂️ Сократить название", "shorten", draft, index)])
@@ -578,22 +579,14 @@ async def show_item(bot: Bot, store: DraftStore, draft: Draft, index: int, *, mo
     head = f"<b>{ui.MARKET_ICON.get(p.marketplace, '')} Товар {index + 1} из {len(draft.items)}</b>" if many else (
         f"<b>{ui.MARKET_ICON.get(p.marketplace, '')} Товар · {p.market_name}</b>")
     title = head + "\n\n" + build_caption(p)
-    if p.price is not None and p.price_source:
-        source = report.PRICE_SOURCES.get(p.price_source, p.price_source)
-        when = f" · {state.age_text(time.time() - p.price_at)}" if p.price_at else ""
-        title += f"\n<i>Цена: {html.escape(source)}{when}</i>"
+    if p.price is not None and p.price_at:
+        title += f"\n<i>Цена обновлена {state.age_text(time.time() - p.price_at)}</i>"
     if p.provisional_title:
         title += "\n\n⚠️ Название восстановлено из адреса ссылки Ozon и может быть неточным."
-    if item.missing and not more:
+    if item.missing:
         title += "\n\nОсталось заполнить — " + ", ".join(item.missing)
-    if item.missing and more:
-        gaps = p.gaps or {}
-        title += "\n\n✏️ <b>Дополните</b>"
-        for label in item.missing:
-            reason = gaps.get(ui.FIELD_KEYS[label], "")
-            title += "\n• " + html.escape(label + (f" — {short_text(reason, 120)}" if reason else ""))
-        if p.reference_note:
-            title += "\nℹ️ " + html.escape(short_text(p.reference_note, 160))
+        if more and p.reference_note:
+            title += "\nℹ️ " + ui.reference_text(p)
     if alt := ui.alternatives_note(p):
         title += "\n🔀 " + alt
     if more:
@@ -1014,18 +1007,14 @@ async def retry_wbcon_item(bot, store, draft, index, slots):
         until = error.until
         if item.product.marketplace != "ozon" or until - time.time() > 300:
             raise
-    await bot.send_message(draft.chat_id, f"WBCON на паузе. Сделаю один повтор "
+    await bot.send_message(draft.chat_id, "Проверка временно недоступна. Повторю "
                            f"после {report.moscow(until)} МСК, если черновик не изменится.")
     with stage("import.wbcon.cooldown"):
         await asyncio.sleep(max(0, until - time.time()) + 1)
     current = store.get(draft.id)
     if not current or current.state != "draft" or current.revision != draft.revision:
         return None
-    try:
-        return await wbcon_item(item, slots)
-    except wbcon.RateLimit as error:
-        raise ParseError("WBCON по-прежнему ограничивает запросы. Автопроверка завершена. "
-                         "Можно заполнить этот черновик фото и ценой из приложения Ozon.") from error
+    return await wbcon_item(item, slots)
 
 
 async def retry_missing(cb, bot, store, draft, index, slots, *, external=False):
@@ -1034,32 +1023,34 @@ async def retry_missing(cb, bot, store, draft, index, slots, *, external=False):
         await cb.answer("Уже загружаю этот черновик, подождите…")
         return
     if not external and (until := paused_until(item.product, item.missing)):
-        await cb.answer(f"Источники на паузе до {report.moscow(until)} МСК. Сейчас можно ввести поле вручную.",
+        await cb.answer(f"Повторите после {report.moscow(until)} МСК или заполните поля вручную.",
                         show_alert=True)
         return
     REFRESHING.add(draft.id)
     try:
-        await cb.answer("Проверяю артикул в WBCON…" if external else "Загружаю недостающие поля…")
+        await cb.answer("Проверяю артикул…" if external else "Загружаю недостающие поля…")
         async with temporary_import(bot, draft.chat_id, "Загружаю недостающие поля…", 1):
             if external:
                 fresh = await retry_wbcon_item(bot, store, draft, index, slots)
                 if fresh is None:
                     return
-                warning = "WBCON не вернул недостающие данные."
             else:
-                fresh, warning = await retrieve_item(item.product.marketplace, item.product.url, slots,
-                                                     need_photo=not item.photo, retry_apify=True)
-    except ParseError as error:
-        await bot.send_message(draft.chat_id, html.escape(str(error)))
+                fresh, _ = await retrieve_item(item.product.marketplace, item.product.url, slots,
+                                               need_photo=not item.photo, retry_apify=True)
+    except wbcon.RateLimit as exc:
+        await bot.send_message(draft.chat_id, f"Повторите после {report.moscow(exc.until)} МСК или заполните поля вручную.")
+        return
+    except ParseError:
+        await bot.send_message(draft.chat_id, "Не удалось обновить товар. Повторите позже или заполните поля вручную.")
         return
     finally:
         REFRESHING.discard(draft.id)
     revised, filled = merge_missing(item, fresh)
     if not filled:
-        reason = "; ".join(f"{label} — {revised.product.gaps.get(ui.FIELD_KEYS[label], '')}".rstrip(" —")
-                           for label in revised.missing) or warning or "Новых данных пока нет."
-        await bot.send_message(draft.chat_id, html.escape(short_text(reason, 600))
-                               + "\nЗаполните поле вручную: пришлите его следующим сообщением или нажмите кнопку под товаром.")
+        note = "Новых данных пока нет."
+        if revised.missing:
+            note += " Заполните вручную — " + ", ".join(revised.missing) + "."
+        await bot.send_message(draft.chat_id, note)
         return
     items = list(draft.items)
     items[index] = revised
@@ -1098,15 +1089,14 @@ async def refill_collection(cb, bot, store, draft, slots):
     lines, changed = [], False
     for i, response in zip(active, responses):
         if isinstance(response, BaseException):
-            lines.append(f"{i + 1}. ошибка: {html.escape(short_text(str(response), 80))}")
+            lines.append(f"{i + 1}. Не удалось обновить товар.")
             continue
         revised, filled = merge_missing(items[i], response[0])
         if filled:
             items[i], changed = revised, True
             lines.append(f"{i + 1}. ✅ {', '.join(filled)}" + (f" · ещё нужно: {', '.join(revised.missing)}" if revised.missing else ""))
         else:
-            reason = "; ".join(revised.product.gaps.get(ui.FIELD_KEYS[label], label) for label in revised.missing)
-            lines.append(f"{i + 1}. без изменений — {html.escape(short_text(reason, 120))}")
+            lines.append(f"{i + 1}. Осталось заполнить — {', '.join(revised.missing)}")
     for i in targets:
         if waiting[i]:
             lines.append(f"{i + 1}. пропущено — источники на паузе до {report.moscow(waiting[i])} МСК")
@@ -1231,8 +1221,8 @@ def duplicate_note(store: DraftStore, products: list[Product]) -> str:
             continue
         title = html.escape(short_text(product.title or previous["title"], 55))
         price = fmt_price(Decimal(previous["price"]))
-        if previous["price_note"]:
-            price += " · " + html.escape(previous["price_note"])
+        if note := visible_price_note(previous["price_note"] or ""):
+            price += " · " + html.escape(note)
         line = f"{index}. {title} · было {price}"
         if previous["post_url"]:
             line += f' · <a href="{html.escape(previous["post_url"], quote=True)}">Прошлый пост</a>'
@@ -1705,8 +1695,8 @@ async def append_links(message, bot, store, slots, editor, request, raw_urls, *,
             continue
         existing.add(key)
         new_items.append(item)
-        if warning:
-            notices.append(f"Товар {len(new_items)}: " + html.escape(warning))
+        if warning and item.missing:
+            notices.append(f"Товар {len(new_items)} · осталось заполнить — {', '.join(item.missing)}")
     store.history.record_fetches(int(time.time()),events)
     if len(new_items) == len(draft.items):
         await status.edit_text("\n".join(notices) or "Новых товаров нет.", reply_markup=cancel_keyboard(request))
@@ -1732,8 +1722,8 @@ async def import_progress(status, label, notice, count):
         await asyncio.sleep(delay)
         delay = 4
         elapsed = int(time.monotonic() - started)
-        text = f"{frame} {label}\nПрошло {elapsed} с"
-        if counts is not None:
+        text = f"{frame} {label} {elapsed} с"
+        if count > 1 and counts is not None:
             text += f" · Готово {counts.ready} из {count}"
             if counts.checked > counts.ready:
                 text += f" · Проверено {counts.checked} из {count}"
@@ -1804,8 +1794,6 @@ async def collect_links(
     early = duplicate_note(store, [Product(market, "", str(url)) for market, url in links])
     label = "Собираю карточку…" if len(links) == 1 else f"Собираю подборку из {len(links)} товаров…"
     notice = "\n\n" + early if early else ""
-    if ozon_short.token() and any(ozon_short.canonical_url(url) for _, url in links):
-        notice += "\nЕсли Ozon не раскроет ссылку, подключу Apify (до $0,04 за ссылку)."
     status = await message.answer(
         "⏳ " + label + notice, link_preview_options=NO_PREVIEW
     )
