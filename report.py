@@ -17,8 +17,9 @@ from decimal import Decimal
 from card import fmt_price, short_text
 from diagnostics import Event
 import state
+import ozon_short
 
-VERSION = "10.0.30-manual"
+VERSION = "10.0.31-manual"
 MOSCOW = timezone(timedelta(hours=3))
 APIFY_PENDING = "Apify ещё собирает карточку"
 
@@ -31,6 +32,7 @@ SOURCE_NAMES = {
     "wbcon.wb": "WBCON · WB",
     "wbcon.ozon": "WBCON · Ozon",
     "apify.ozon": "Apify · Ozon",
+    ozon_short.SOURCE: "Короткая ссылка Ozon · Apify",
     "apify.wb": "Apify · WB",
     "parserhub.wb": "ParserHub · WB",
     "parserhub.ozon": "ParserHub · Ozon",
@@ -93,6 +95,8 @@ def _short(event: Event) -> str:
     text = f"{name}: {OUTCOMES.get(event.outcome, event.outcome)}"
     if event.http and event.outcome != "skipped":
         text += f" (HTTP {event.http})"
+    if event.source == ozon_short.SOURCE and event.http and event.detail:
+        text += " · " + event.detail
     if event.source.startswith("apify.") and event.detail.startswith("run="):
         text += " (" + event.detail.removeprefix("run=") + ")"
     if event.retry_at and event.retry_at > time.time():
@@ -155,6 +159,19 @@ def next_action(product, has_photo: bool, events: list[Event]) -> str:
         return "Всё готово. Нажмите «🚀 Опубликовать», когда захотите отправить пост в канал."
     if any(event.source.startswith("apify.") and event.outcome == "pending" for event in events):
         return APIFY_PENDING + ". Нажмите «Дозагрузить», чтобы забрать результат."
+    if len(missing) == 3 and product.marketplace == "ozon" and ozon_short.canonical_url(product.url):
+        if not ozon_short.token():
+            return "Ozon не раскрыл ссылку. Для автозагрузки добавьте APIFY_OZON_SHORT_TOKEN в Railway."
+        if any(e.source == ozon_short.SOURCE and e.outcome == "skipped" for e in events):
+            return "Отправьте короткую ссылку обычным сообщением, чтобы запустить загрузку."
+        reason = product.gaps.get("title", "")
+        if "invalid-token" in reason or "Apify: ошибка (HTTP 401)" in reason:
+            return "Apify отклонил ключ. Проверьте APIFY_OZON_SHORT_TOKEN в Railway."
+        if "not-enough-usage" in reason:
+            return "Apify сообщает о нехватке средств. Проверьте баланс в Apify Console."
+        if "store-terms-not-accepted" in reason:
+            return "Откройте cliqtomedia/ozon-scraper в Apify и проверьте условия использования."
+        return (reason or "Не удалось раскрыть ссылку.") + " Проверьте /diag со ссылкой или повторите через 5 минут."
     retry = retry_moment(events)
     when = f" или повторите после {moscow(retry)} МСК" if retry else ""
     if missing == ["title"] and product.provisional_title:
@@ -227,6 +244,7 @@ def settings_flags() -> dict:
         "wb_dest_default": (os.getenv("WB_DEST") or "-1257786") == "-1257786",
         "apify": bool(os.getenv("APIFY_OZON_TOKEN", "").strip()),
         "apify_automatic": automatic(),
+        "apify_short": bool(ozon_short.token()),
         "apify_wb_automatic": automatic("wb"),
         "parserhub": bool(os.getenv("PARSERHUB_TOKEN", "").strip()),
         "tg_preview": bool(os.getenv("TG_API_ID", "").strip() and os.getenv("TG_API_HASH", "").strip()),
@@ -245,7 +263,7 @@ def export(results: list[tuple[str, object, bool, list[Event]]]) -> str:
             f"BHAPI wb={int(flags['bhapi_wb'])} oz={int(flags['bhapi_ozon'])} · dest_default={int(flags['wb_dest_default'])} · "
             f"ParserHub={int(flags['parserhub'])} · Apify={int(flags['apify'])} · "
             f"Apify_auto={int(flags['apify_automatic'])} · Apify_wb={int(flags['apify_wb_automatic'])} · "
-            f"tgprev={int(flags['tg_preview'])} · "
+            f"Apify_short={int(flags['apify_short'])} · tgprev={int(flags['tg_preview'])} · "
             f"{datetime.now(MOSCOW).strftime('%d.%m %H:%M')} МСК")
     lines = [head]
     for value, product, has_photo, events in results:

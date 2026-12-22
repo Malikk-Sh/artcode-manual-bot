@@ -61,16 +61,17 @@ from diagnostics import capture, capture_events, event, step
 from report import field_gaps
 from screenshot_price import recognize
 from hints import fields as message_fields
-from prices import fetch_product, market_url, recall, recall_wb_article_price, saved_markup, supplement_one, supplement_wb
+from prices import fetch_product, market_url, remember, recall, recall_wb_article_price, saved_markup, supplement_one, supplement_wb
 import bhapi
 import parserhub
 import apify_ozon
+import ozon_short
 import report
 import state
 import tg_preview
 from telegram_proxy import ProxySession, configured_proxies, validate_proxy
 from storefront import sku_in_url
-from ozon import fetch_ozon
+from ozon import UnresolvedShortLink, fetch_ozon
 from monitor import fetch_result, price_threshold, run_price_watch
 from outbound import refresh_reaction, start_clicks
 from stats import PERIODS, render_history, render_stats
@@ -317,31 +318,44 @@ def settle(product: Product, photo: bytes | None, source: str = "market") -> Pro
 async def retrieve_item(
     market: str, url: str, slots: asyncio.Semaphore, *, need_photo: bool = True, direct_only: bool = False,
     allow_paid: bool = True, fresh: bool = False, background: bool = False, retry_apify: bool = False,
+    resolve_short: bool = False,
 ) -> tuple[DraftItem, str]:
-    async with fetch_slot(slots):
-        with capture_events() as failed_events:
+    with capture_events() as failed_events:
+        try:
             try:
-                request = fetch_product(url, direct_only=direct_only, allow_paid=allow_paid, fresh=fresh,
-                                        background=background, retry_apify=retry_apify)
-                product = await asyncio.wait_for(request, 55) if direct_only else await request
-                failure = None
-            except LinkError:
-                raise
-            except ParseError as error:
-                failure = str(error)
-            except asyncio.TimeoutError:
-                failure = "Витрина ответила слишком поздно."
-            except Exception as error:
-                log.warning("Не удалось разобрать ответ %s (%s)", market, type(error).__name__)
-                failure = "Витрина не отдала данные в ожидаемом формате."
-        if failure is not None:
-            empty = Product(market, "", url, import_note=failure)
-            empty.trace = list(failed_events)
-            empty.gaps = field_gaps(empty, False, empty.trace)
-            return DraftItem(empty), failure
+                async with fetch_slot(slots):
+                    request = fetch_product(url, direct_only=direct_only, allow_paid=allow_paid, fresh=fresh,
+                                            background=background, retry_apify=retry_apify)
+                    product = await asyncio.wait_for(request, 55) if direct_only else await request
+            except UnresolvedShortLink:
+                if (not allow_paid or background or (direct_only and not resolve_short)
+                        or not ozon_short.token() or not ozon_short.canonical_url(url)):
+                    raise
+                # Ожидание Apify не занимает общий слот загрузки витрин и фотографий.
+                product = await ozon_short.lookup(url, allow_start=not fresh)
+                product.trace = list(failed_events)
+                remember(product)
+                if not direct_only:
+                    product = await supplement_one(product, allow_paid=False, background=False)
+            failure = None
+        except LinkError:
+            raise
+        except ParseError as error:
+            failure = str(error)
+        except asyncio.TimeoutError:
+            failure = "Витрина ответила слишком поздно."
+        except Exception as error:
+            log.warning("Не удалось разобрать ответ %s (%s)", market, type(error).__name__)
+            failure = "Витрина не отдала данные в ожидаемом формате."
+    if failure is not None:
+        empty = Product(market, "", url, import_note=failure)
+        empty.trace = list(failed_events)
+        empty.gaps = field_gaps(empty, False, empty.trace)
+        return DraftItem(empty), failure
 
-        if not need_photo:
-            return DraftItem(product), product.import_note
+    if not need_photo:
+        return DraftItem(product), product.import_note
+    async with fetch_slot(slots):
         with capture_events() as photo_events:
             try:
                 photo, index = await asyncio.wait_for(download_jpeg(product), timeout=18)
@@ -389,7 +403,7 @@ async def retrieve_links(links, slots, *, fresh=False, retry_apify=False, saved_
         return DraftItem(settle(product, photo, source), photo, index)
 
     responses = await asyncio.gather(
-        *(retrieve_item(market, str(url), slots, direct_only=True, need_photo=False, fresh=fresh)
+        *(retrieve_item(market, str(url), slots, direct_only=True, need_photo=False, fresh=fresh, resolve_short=True)
           for market, url in links), return_exceptions=True,
     )
     positions = [i for i, response in enumerate(responses) if isinstance(response, tuple)]
@@ -419,7 +433,9 @@ async def retrieve_links(links, slots, *, fresh=False, retry_apify=False, saved_
 
     async def finish_item(i, product):
         item, warning = responses[i]
-        product = await supplement_one(product, allow_paid=True, background=False,
+        # На артикул из короткой ссылки не запускаем второй платный обработчик.
+        paid = not fresh and not any(e.source == ozon_short.SOURCE for e in product.trace)
+        product = await supplement_one(product, allow_paid=paid, background=False,
                                        retry_apify=retry_apify, auto_retry_apify=True)
         if item.product is product:
             return item, warning
@@ -935,7 +951,12 @@ def merge_missing(item: DraftItem, fresh: DraftItem) -> tuple[DraftItem, list[st
         product = replace(product, image_urls=candidate.image_urls)
     if candidate.reference_note and not product.price:
         product = replace(product, reference_note=candidate.reference_note)
-    if filled and sku_in_url(candidate.url) == sku_in_url(current.url):
+    if (current.marketplace == candidate.marketplace == "ozon"
+            and ozon_short.canonical_url(current.url) and sku_in_url(candidate.url)):
+        product = replace(product, url=candidate.url)
+        if not filled:
+            filled.append("артикул")
+    elif filled and sku_in_url(candidate.url) == sku_in_url(current.url):
         product = replace(product, url=candidate.url)
     product.trace = list(candidate.trace)
     product.gaps = field_gaps(product, photo is not None, product.trace)
@@ -956,6 +977,8 @@ def paused_until(product: Product, missing: tuple[str, ...]) -> float | None:
         candidates.append("wbcon.wb")
     if missing and parserhub.available(product):
         candidates.append("parserhub")
+    if market == "ozon" and ozon_short.token() and ozon_short.canonical_url(product.url):
+        candidates.append(ozon_short.SOURCE)
     if apify_ozon.automatic(market):
         candidates.append("apify." + market)
     if bhapi.token(market):
@@ -1318,6 +1341,7 @@ async def diagnose(value, slots):
         key_set = bool(os.getenv(f"BHAPI_{market_name.upper()}_TOKEN", "").strip())
         settings.append(f"{market_name.upper()} · WBCON {'вкл.' if fallback else 'выкл.'} · "
                         f"BHAPI {'подключён' if key_set else 'без ключа'}")
+    settings[1] += " · Короткие ссылки Ozon · Apify " + ("ключ задан" if ozon_short.token() else "без ключа")
     if not value:
         pauses = state.STATE.blocks()
         paused = "\n".join(f"⏸ {report.SOURCE_NAMES.get(k, k)} — пауза до {report.moscow(v[0])} МСК"
@@ -1780,6 +1804,8 @@ async def collect_links(
     early = duplicate_note(store, [Product(market, "", str(url)) for market, url in links])
     label = "Собираю карточку…" if len(links) == 1 else f"Собираю подборку из {len(links)} товаров…"
     notice = "\n\n" + early if early else ""
+    if ozon_short.token() and any(ozon_short.canonical_url(url) for _, url in links):
+        notice += "\nЕсли Ozon не раскроет ссылку, подключу Apify (до $0,04 за ссылку)."
     status = await message.answer(
         "⏳ " + label + notice, link_preview_options=NO_PREVIEW
     )

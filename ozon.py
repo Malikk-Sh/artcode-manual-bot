@@ -72,6 +72,10 @@ def outcome_of(note: str) -> tuple[str, int | None]:
     return "error", http
 
 
+class UnresolvedShortLink(ParseError):
+    """Оба хоста Ozon отказали до получения артикула."""
+
+
 async def resolve(client, url: str) -> httpx.URL:
     """Адрес карточки из прямой или короткой ссылки. Короткую пробуем на двух хостах Ozon.
 
@@ -104,6 +108,8 @@ async def resolve(client, url: str) -> httpx.URL:
             return target
         outcome, http = outcome_of(str(error))
         event("ozon.short", outcome, http=http, ms=timer.ms, detail=host)
+    if len(hosts) > 1 and error is not None:
+        raise UnresolvedShortLink(str(error)) from error
     raise error or ParseError("Ozon не раскрыл короткую ссылку. Пришлите /ozon и артикул из приложения.")
 
 
