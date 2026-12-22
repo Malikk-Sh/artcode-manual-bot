@@ -24,6 +24,7 @@ import re
 import time
 from dataclasses import dataclass
 from data_paths import data_path
+import bot_profile
 
 from diagnostics import event
 
@@ -52,7 +53,7 @@ class Preview:
 def credentials() -> tuple[int, str, str] | None:
     api_id = os.getenv("TG_API_ID", "").strip()
     api_hash = os.getenv("TG_API_HASH", "").strip()
-    token = os.getenv("BOT_TOKEN", "").strip()
+    token = bot_profile.telegram_token()
     if not (api_id.isdigit() and re.fullmatch(r"[0-9a-f]{32}", api_hash) and token):
         return None
     return int(api_id), api_hash, token

@@ -19,7 +19,7 @@ from diagnostics import Event
 import state
 import ozon_short
 
-VERSION = "10.0.33-manual"
+VERSION = "10.0.34-manual"
 MOSCOW = timezone(timedelta(hours=3))
 APIFY_PENDING = "Apify ещё собирает карточку"
 

@@ -77,6 +77,7 @@ from monitor import fetch_result, price_threshold, run_price_watch
 from outbound import refresh_reaction, start_clicks
 from stats import PERIODS, render_history, render_stats
 import publication_settings
+import bot_profile
 import ui
 from history import FALLBACK_SOURCES, product_key
 from wb import fetch_wb, prefetch_many
@@ -86,9 +87,9 @@ load_dotenv()
 log = logging.getLogger("shopbot")
 router = Router()
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-ADMIN_IDS = {int(x) for x in re.findall(r"\d+", os.getenv("ADMIN_IDS", ""))}
-CONFIGURED_CHANNEL = os.getenv("CHANNEL_ID", "").strip()
+BOT_TOKEN = bot_profile.telegram_token()
+ADMIN_IDS = bot_profile.admin_ids()
+CONFIGURED_CHANNEL = bot_profile.configured_channel()
 CONFIGURED_CHANNEL_ID = parse_channel(CONFIGURED_CHANNEL)
 CHANNEL_ID = CONFIGURED_CHANNEL_ID
 DB_PATH = data_path("borzmarket.sqlite3")
@@ -2252,7 +2253,48 @@ async def main() -> None:
         await run_bot(diagnostics)
 
 
+async def check_borzmarket_candidate():
+    """Проверка прав до остановки VPS. Не забирает обновления и не отправляет сообщения."""
+    if bot_profile.active() or not bot_profile.candidate_token():
+        return
+    try:
+        target = bot_profile.candidate_id()
+        destination = parse_channel(os.getenv("BORZMARKET_CHANNEL_ID", ""))
+        extra_count = len(bot_profile.additional_admins())
+        async with Bot(bot_profile.candidate_token()) as candidate:
+            account = await candidate.get_me(request_timeout=10)
+            if account.id != target:
+                raise ValueError("Аккаунт не совпал.")
+            webhook = await candidate.get_webhook_info(request_timeout=10)
+            log.info("event=borzmarket_check username=%s webhook=%d extra_admins=%d",
+                     account.username, bool(webhook.url), extra_count)
+            if destination is None:
+                log.warning("event=borzmarket_check channel=missing")
+                return
+            channel = await publication_settings.verify(candidate, destination)
+            log.info("event=borzmarket_check channel=%s channel_id=%d can_post=1",
+                     channel.username, channel.id)
+    except (TelegramAPIError, TimeoutError, OSError, ValueError) as error:
+        log.warning("event=borzmarket_check failed=%s", type(error).__name__)
+
+
+async def verified_destination(bot, store, channel, binding):
+    """Новый профиль привязывается к ID проверенного канала. Сохраняем защиту перенесённых баз."""
+    if not bot_profile.active() or channel is None:
+        return channel
+    try:
+        verified = await publication_settings.verify(bot, channel)
+    except ValueError:
+        log.warning("event=borzmarket_channel can_post=0")
+        return None
+    if channel != verified.id:
+        publication_settings.switch(store, verified, channel, binding)
+    log.info("event=borzmarket_channel channel=%s channel_id=%d can_post=1", verified.username, verified.id)
+    return verified.id
+
+
 async def run_bot(diagnostics: RuntimeDiagnostics) -> None:
+    await check_borzmarket_candidate()
     bot = create_bot()
     bot.session.middleware(diagnostics.telegram_request)
     store = DraftStore(DB_PATH)
@@ -2263,8 +2305,13 @@ async def run_bot(diagnostics: RuntimeDiagnostics) -> None:
     workers: list[asyncio.Task[None]] = []
     click_runner = None
     try:
+        account = await bot.me()
+        log.info("event=bot_profile borzmarket=%d username=%s admins=%d extra_admins=%d",
+                 bot_profile.active(), account.username, len(ADMIN_IDS),
+                 len(bot_profile.additional_admins()) if bot_profile.active() else 0)
         publication_settings.init(store)
         channel, binding = publication_settings.startup_channel(store, DB_PATH, bot.id, CONFIGURED_CHANNEL_ID)
+        channel = await verified_destination(bot, store, channel, binding)
         set_publication_channel(channel)
         if channel is None:
             log.warning(publication_settings.CHANNEL_CONFIRMATION_REQUIRED)
@@ -2274,7 +2321,6 @@ async def run_bot(diagnostics: RuntimeDiagnostics) -> None:
             configured_channel=CONFIGURED_CHANNEL_ID, binding=binding,
         ))
         dp.include_router(router)
-        await bot.me()
         log.info("event=apify_wb_config version=%s enabled=%d max_total_charge_usd=%s auto_retry=0",
                  report.VERSION, apify_ozon.automatic("wb"), apify_ozon.WB_MAX_RUN_CHARGE_USD)
         monitor = os.getenv("PRICE_MONITOR", "0") == "1"
