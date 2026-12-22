@@ -19,6 +19,7 @@ ENDPOINT = API_BASE + "/actors/solidrows~ozon-scraper/runs"
 WB_ENDPOINT = API_BASE + "/actors/automation-lab~wildberries-scraper/runs"
 # Apify rejects caps below this Actor's published minimalMaxTotalChargeUsd.
 MAX_RUN_CHARGE_USD = "0.50"
+WB_MAX_RUN_CHARGE_USD = "0.10"
 API_ERROR_CODES = {
     "actor-disabled", "actor-memory-limit-exceeded", "actor-not-found", "actor-run-failed",
     "apify-plan-required-to-use-paid-actor", "build-not-found", "concurrent-runs-limit-exceeded",
@@ -68,7 +69,9 @@ def ozon_payload(product: Product, sku: str, retried: bool) -> dict:
 
 def token(market="ozon"):
     if market == "wb":
-        return os.getenv("APIFY_WB_TOKEN", "").strip() or token()
+        key = os.getenv("APIFY_WB_TOKEN", "").strip() or token()
+        # Не отправляем в API нераскрытую ссылку на переменную Railway.
+        return "" if key.startswith("${{") else key
     return os.getenv("APIFY_OZON_TOKEN", "").strip()
 
 
@@ -243,7 +246,7 @@ async def lookup(product, *, retry=False, auto_retry=False):
                     endpoint = ENDPOINT
                     if market == "wb":
                         endpoint = WB_ENDPOINT
-                        params["maxTotalChargeUsd"] = "0.10"
+                        params["maxTotalChargeUsd"] = WB_MAX_RUN_CHARGE_USD
                         payload.update(productIds=[sku], dest=dest, includeReviews=False, includePriceHistory=False)
                     else:
                         payload.update(ozon_payload(product, sku, retried))
@@ -292,7 +295,9 @@ async def lookup(product, *, retry=False, auto_retry=False):
 
     result = await net.once(request_key, limited_run)
     original_rows = result.rows
-    if result.retry_at is not None:
+    # Для WB повтор возможен только по кнопке в следующем вызове run().
+    # Даже ручная дозагрузка не должна сделать второй POST при TIMED-OUT.
+    if market == "ozon" and result.retry_at is not None:
         manual_due = retry and result.retry_at <= time.time()
         auto_due = auto_retry and not result.retried
         if manual_due or auto_due:

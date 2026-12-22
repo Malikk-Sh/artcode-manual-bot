@@ -1331,6 +1331,7 @@ async def diagnose(value, slots):
         key_set = bool(os.getenv(f"BHAPI_{market_name.upper()}_TOKEN", "").strip())
         settings.append(f"{market_name.upper()} · WBCON {'вкл.' if fallback else 'выкл.'} · "
                         f"BHAPI {'подключён' if key_set else 'без ключа'}")
+    settings[0] += " · Apify " + ("вкл. без автоповтора" if apify_ozon.automatic("wb") else "выкл.")
     settings[1] += " · Короткие ссылки Ozon · Apify " + ("ключ задан" if ozon_short.token() else "без ключа")
     if not value:
         pauses = state.STATE.blocks()
@@ -2274,6 +2275,8 @@ async def run_bot(diagnostics: RuntimeDiagnostics) -> None:
         ))
         dp.include_router(router)
         await bot.me()
+        log.info("event=apify_wb_config version=%s enabled=%d max_total_charge_usd=%s auto_retry=0",
+                 report.VERSION, apify_ozon.automatic("wb"), apify_ozon.WB_MAX_RUN_CHARGE_USD)
         monitor = os.getenv("PRICE_MONITOR", "0") == "1"
         if monitor:
             price_threshold()
