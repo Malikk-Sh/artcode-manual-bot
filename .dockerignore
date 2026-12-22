@@ -1,0 +1,8 @@
+*
+!*.py
+!requirements*.txt
+!art_code_logo.webp
+!art_code_poster.jpg
+!wb_media_ranges.json
+!fonts/
+!fonts/**
